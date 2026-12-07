@@ -1,0 +1,125 @@
+# FocusPaw 2.0
+
+FocusPaw is a local-first personal AI desktop companion that observes permitted digital activity, interprets it with explicit uncertainty, stores user-controlled persistent memories, and uses those memories to answer questions and generate reports.
+
+**Core loop:** Observe → Understand → Remember → Assist.
+
+## Status
+
+Screenshot capture, image processing, OCR, and a local vision-analysis module are implemented. Observation Processor/database integration and the desktop UI remain future work.
+
+## Principles
+
+- Memory is shared infrastructure for the assistant, analytics, and reports.
+- Raw observations, inferences, user-confirmed facts, and generated summaries remain distinguishable and traceable to evidence.
+- Deterministic code calculates durations and statistics. AI interprets validated, minimized context and must not invent personal history.
+- SQLite structured memory comes first; vector search is deferred until a demonstrated retrieval need.
+- Monitoring is visible, local by default, configurable, pausable, and erasable. No keylogging, credential capture, or hidden monitoring; screenshot capture is explicit and never automatic.
+- Build a modular monolith. Keep platform and AI providers behind replaceable interfaces.
+
+## Planned technology
+
+Python 3.12+, PySide6, SQLite, SQLAlchemy 2.x, pytest, and Ollama as the default local AI provider. Initial target: Windows 11. Do not assume a model is installed or download one without consent. FastAPI is not part of the initial 2.0 design; services can later be exposed through an API if a real boundary appears.
+
+## Project documents
+
+- [Project specification](PROJECT_SPECIFICATION.md)
+- [Architecture](ARCHITECTURE.md)
+- [Database design](DATABASE_DESIGN.md)
+- [Memory architecture](MEMORY_ARCHITECTURE.md)
+- [Development roadmap](DEVELOPMENT_ROADMAP.md)
+- [Technical decisions](TECHNICAL_DECISIONS.md)
+
+## Screenshot capture (Phase 1)
+
+The capture module uses `mss` to capture each monitor as RGB bytes in RAM. It does not write screenshots to disk. `capture_once()` returns monitor frames for direct processing; periodic capture can hand frames to an `on_capture` processor callback. After that callback returns, the capture worker releases its frame references.
+
+```python
+from app.monitoring.screenshot_capture import ScreenshotCaptureService
+
+service = ScreenshotCaptureService(interval_seconds=30, on_capture=image_processor.accept_frames)
+service.start()  # explicit opt-in; first capture is immediate
+service.pause()  # pause periodic capture
+service.resume()
+service.stop()
+```
+
+Importing or constructing the service does not capture. One reusable MSS context serves repeated captures; RGB buffers are validated before downstream processing. Black or malformed frames are retried (3 retries by default, configurable with `max_retries`), and a final failure is logged and raised/reported through `on_error`. Install the dependency with `venv\Scripts\python.exe -m pip install -r requirements.txt`.
+
+## Image processing (Phase 2)
+
+Connect the screenshot service directly to the processor:
+
+```python
+from app.monitoring.image_processing import ImageProcessingService
+from app.monitoring.screenshot_capture import ScreenshotCaptureService
+
+image_processor = ImageProcessingService(on_processed=ocr_or_vision_handler)
+capture_service = ScreenshotCaptureService(
+    interval_seconds=30,
+    on_capture=image_processor.handle_capture,
+)
+```
+
+The processor uses OpenCV for thumbnail-based change detection and Pillow for resizing and in-memory PNG optimization. First frames and significant changes are emitted; unchanged frames are skipped. Tunable settings include `max_dimension`, `comparison_size`, `min_changed_ratio`, and `pixel_delta_threshold`. No image files are created.
+
+## OCR integration (Phase 3)
+
+OCR consumes the optimized PNG bytes in RAM and returns text, confidence, word boxes, and grouped line regions. `on_result` is the handoff point for the Observation Processor:
+
+```python
+from app.monitoring.ocr_engine import OCREngine
+from app.monitoring.image_processing import ImageProcessingService
+
+ocr_engine = OCREngine(language="eng", on_result=observation_processor.handle_ocr_result)
+image_processor = ImageProcessingService(on_processed=ocr_engine.handle_processed_image)
+```
+
+The default backend streams PNG bytes to the Tesseract executable through stdin and parses TSV text from stdout, so OCR does not create temporary image files. Install Tesseract OCR separately and ensure its executable and language data are available. `TesseractOCRBackend(tesseract_cmd=r"C:\path\to\tesseract.exe")` can set a non-default executable path. OCR results remain in memory unless the downstream Observation Processor chooses to persist structured text.
+
+## Vision model integration (Phase 4)
+
+Vision analysis runs through a local Ollama model. Select a vision-capable model already installed in Ollama; FocusPaw does not download models automatically. Configure it with `FOCUSPAW_VISION_MODEL` or pass a model name directly. The default Ollama URL is loopback-only; remote endpoints require explicit `allow_remote=True` because screenshots may contain private information.
+
+```python
+from app.monitoring.image_processing import ImageProcessingService
+from app.monitoring.ocr_engine import OCREngine
+from app.monitoring.screenshot_capture import ScreenshotCaptureService
+from app.monitoring.vision_analyzer import OllamaVisionProvider, VisionAnalyzer
+
+vision = VisionAnalyzer(
+    OllamaVisionProvider(model="gemma4"),
+    on_result=observation_processor.handle_vision_result,
+)
+ocr = OCREngine(on_result=observation_processor.handle_ocr_result)
+
+def analyze_changed_image(image):
+    ocr_result = ocr.process(image)
+    vision.analyze(image, ocr_result)
+
+image_processor = ImageProcessingService(on_processed=analyze_changed_image)
+capture = ScreenshotCaptureService(on_capture=image_processor.handle_capture)
+```
+
+The analyzer sends the processed image and bounded OCR text to Ollama and validates a structured response describing screen type, visual elements, context, and confidence. It skips unchanged image hashes, low-change frames, and per-monitor calls inside a configurable cooldown. `force=True` bypasses these gates when an explicit analysis is needed. Screenshots and model responses are not saved by this module.
+
+## Observation processing (Phase 5)
+
+Set `DATABASE_URL` to a PostgreSQL connection string, for example `postgresql+psycopg://user:password@localhost:5432/focuspaw`. Initialize the initial table schema explicitly, then connect the processor as the image-processing callback:
+
+```python
+from app.database.repositories.screen_observation import PostgresScreenObservationRepository
+from app.monitoring.image_processing import ImageProcessingService
+from app.monitoring.observation_processor import ObservationProcessor
+
+repository = PostgresScreenObservationRepository.from_environment(create_schema=True)
+observation_processor = ObservationProcessor(
+    repository,
+    ocr_engine=ocr,
+    vision_analyzer=vision,
+    on_observation=activity_analyzer.process_observation,
+)
+image_processor = ImageProcessingService(on_processed=observation_processor.handle_processed_image)
+```
+
+The processor validates timestamps, monitor identity, OCR regions, visual elements, and confidence with Pydantic; filters empty/noise-only results; and deduplicates matching content within a configurable time bucket. PostgreSQL stores text, visual descriptions, confidence, coordinates, and metadata only. Screenshot pixels are represented by a SHA-256 digest and are not persisted. Duplicate or irrelevant observations are not forwarded to the Activity Analyzer.

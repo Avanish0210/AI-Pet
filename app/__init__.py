@@ -1,0 +1,1 @@
+"""FocusPaw application package."""
