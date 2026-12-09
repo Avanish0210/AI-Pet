@@ -55,6 +55,7 @@ class ScreenObserver:
             max_retries=max_retries,
         )
         self._owns_repository = False
+        self._owned_vision_provider: VisionProvider | None = None
 
     @classmethod
     def from_environment(
@@ -69,6 +70,7 @@ class ScreenObserver:
 
         repository = PostgresScreenObservationRepository.from_environment()
         model = os.environ.get("FOCUSPAW_VISION_MODEL", "").strip()
+        provider = None
         try:
             provider = OllamaVisionProvider(model=model) if model else None
             observer = cls(
@@ -79,7 +81,12 @@ class ScreenObserver:
                 on_capture_error=on_capture_error,
                 max_retries=max_retries,
             )
+            observer._owned_vision_provider = provider
         except Exception:
+            if provider is not None:
+                close_provider = getattr(provider, "close", None)
+                if callable(close_provider):
+                    close_provider()
             repository.close()
             raise
         observer._owns_repository = True
@@ -120,10 +127,16 @@ class ScreenObserver:
         """Stop capture and close owned persistence resources."""
 
         self.capture_service.close()
+        if self._owned_vision_provider is not None:
+            close_provider = getattr(self._owned_vision_provider, "close", None)
+            if callable(close_provider):
+                close_provider()
+            self._owned_vision_provider = None
         if self._owns_repository:
             close_repository = getattr(self.observation_processor.repository, "close", None)
             if callable(close_repository):
                 close_repository()
+            self._owns_repository = False
 
     def _handle_capture(self, frames) -> None:
         """Process periodic frames one at a time to limit retained image data."""

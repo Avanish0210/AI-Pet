@@ -1,0 +1,8 @@
+{
+  "name": "focuspaw-browser-observer",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test"
+  }
+}

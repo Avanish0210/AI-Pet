@@ -167,10 +167,7 @@ class ImageProcessingService:
                 continue
             processed.append(image)
             if self._on_processed is not None:
-                try:
-                    self._on_processed(image)
-                except Exception:
-                    logger.exception("Processed-image callback failed")
+                self._on_processed(image)
         return tuple(processed)
 
     def handle_capture(self, frames: tuple[ScreenshotFrame, ...]) -> None:

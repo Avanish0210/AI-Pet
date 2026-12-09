@@ -4,9 +4,11 @@ FocusPaw is a local-first personal AI desktop companion that observes permitted 
 
 **Core loop:** Observe → Understand → Remember → Assist.
 
+![alt text](Architecture.png)
+
 ## Status
 
-Screenshot capture, image processing, OCR, and a local vision-analysis module are implemented. Observation Processor/database integration and the desktop UI remain future work.
+Screenshot capture, image processing, OCR, local vision analysis, structured PostgreSQL screen observations, and foreground application metadata observation are implemented. Activity analysis and the desktop UI remain future work.
 
 ## Principles
 
@@ -111,15 +113,72 @@ Set `DATABASE_URL` to a PostgreSQL connection string, for example `postgresql+ps
 from app.database.repositories.screen_observation import PostgresScreenObservationRepository
 from app.monitoring.image_processing import ImageProcessingService
 from app.monitoring.observation_processor import ObservationProcessor
+from main import observation_collector
 
 repository = PostgresScreenObservationRepository.from_environment(create_schema=True)
 observation_processor = ObservationProcessor(
     repository,
     ocr_engine=ocr,
     vision_analyzer=vision,
-    on_observation=activity_analyzer.process_observation,
+    on_observation=observation_collector.collect,
 )
 image_processor = ImageProcessingService(on_processed=observation_processor.handle_processed_image)
 ```
 
-The processor validates timestamps, monitor identity, OCR regions, visual elements, and confidence with Pydantic; filters empty/noise-only results; and deduplicates matching content within a configurable time bucket. PostgreSQL stores text, visual descriptions, confidence, coordinates, and metadata only. Screenshot pixels are represented by a SHA-256 digest and are not persisted. Duplicate or irrelevant observations are not forwarded to the Activity Analyzer.
+The processor validates timestamps, monitor identity, OCR regions, visual elements, and confidence with Pydantic; filters empty/noise-only results; and deduplicates matching content within a configurable time bucket. PostgreSQL stores text, visual descriptions, confidence, coordinates, and metadata only. Screenshot pixels are represented by a SHA-256 digest and are not persisted. The processed screen record is passed to the shared Observation Collector after it is saved.
+
+## Shared Observation Collector
+
+[`app/monitoring/observation_collector.py`](app/monitoring/observation_collector.py) accepts validated `ScreenObservation` records and the dataclass events from Application and Browser Observation. It wraps each in a `CollectedObservation` with a source, event type, UTC observation/receipt timestamps, and JSON-serializable payload. The collector has no repository: screen records remain stored by the Screen Observation PostgreSQL repository, and all three sources pass through the same callback to Activity Analysis.
+
+```python
+from main import app, observation_collector
+from app.monitoring.application_observation import ApplicationObserver
+from app.monitoring.screen_observer import ScreenObserver
+
+app.state.activity_analyzer = activity_analyzer  # process_observation(envelope)
+application_observer = ApplicationObserver(on_event=observation_collector.collect)
+screen_observer = ScreenObserver.from_environment(
+    on_observation=observation_collector.collect,
+)
+```
+
+Browser events received by FastAPI already use this collector. Start and stop Screen/Application observers under the product's explicit monitoring controls. Activity Analysis receives normalized envelopes through `process_observation`; this repository does not yet contain the Activity Analyzer itself.
+
+## Application observation
+
+Application observation reads only the foreground window handle/title and process metadata (name, PID, and executable path). It does not capture screenshots, read window contents, inspect browser pages, or monitor keyboard/mouse input. `psutil` and Windows-only `pywin32` are already listed in `requirements.txt`.
+
+```python
+from main import observation_collector
+from app.monitoring.application_observation import (
+    ApplicationObservationConfig,
+    ApplicationObserver,
+)
+
+observer = ApplicationObserver(
+    config=ApplicationObservationConfig(poll_interval_seconds=1.0),
+    on_event=observation_collector.collect,
+)
+observer.start()
+# On application shutdown:
+observer.stop()  # emits the final application session, if one is active
+```
+
+Events are `ApplicationSwitchEvent`, `WindowChangeEvent`, and `ApplicationSessionEvent`. App identity is based on executable path (or process name/PID when unavailable), so switching windows in the same app emits only a window-change event. Session durations use `time.monotonic()` and cumulative totals are available from `observer.cumulative_usage_seconds`. A missing or inaccessible foreground window ends the active session; the next valid window starts a new baseline. The shared collector converts these dataclasses into the same source-tagged envelope used for screen and browser events.
+
+Windows foreground metadata cannot establish whether a person is actively using a foreground app during an idle period. This module deliberately avoids querying keyboard/mouse activity, so durations represent foreground-app time between valid observations, not confirmed hands-on time.
+
+## Browser observation (Chrome extension)
+
+The Manifest V3 extension is in [`extensions/chrome-browser-observer`](extensions/chrome-browser-observer). It starts disabled and reads only the active tab's web URL/title through the Chrome Tabs API. It has no content script, cookies, form access, history access, screenshot, OCR, or input permissions. It skips incognito tabs and excluded domains, removes URL fragments and sensitive query parameters, and does not queue browsing data when the backend is unavailable.
+
+The Python receiver is `POST /api/browser-observation/events` in the FastAPI app. It accepts requests only from loopback, the configured Chrome extension origin, and a matching bearer token. Start the backend on loopback:
+
+```powershell
+uvicorn main:app --host 127.0.0.1 --port 8000
+```
+
+Load the extension directory as an unpacked extension in Chrome. Copy its displayed extension ID, set `FOCUSPAW_BROWSER_EXTENSION_ID` to that ID, and set `FOCUSPAW_BROWSER_EXTENSION_TOKEN` to a random token of at least 32 characters before starting the backend. The token can be generated locally with `python -c "import secrets; print(secrets.token_urlsafe(32))"`. In the extension options, paste the same token, set excluded domains if needed, and enable observation. Optional backend settings are `FOCUSPAW_BROWSER_OBSERVATION_ENABLED=false`, `FOCUSPAW_BROWSER_EXCLUDED_DOMAINS=example.com,private.example`, and `FOCUSPAW_BROWSER_STALE_TIMEOUT_SECONDS=90`.
+
+The Python observer emits dataclasses for browser identification, active-tab changes, navigation, and website-usage sessions. Sessions use monotonic durations and end at the last authenticated heartbeat after disconnect, so offline time is not charged. Browser events flow through the shared Observation Collector and reach the injected Activity Analyzer when configured. No additional database is used.

@@ -94,6 +94,16 @@ def test_processor_callback_receives_only_changed_images() -> None:
     assert received == list(results)
 
 
+def test_processor_callback_failure_is_reported_to_one_shot_caller() -> None:
+    def fail(_image):
+        raise RuntimeError("observation persistence failed")
+
+    frame = frame_from_array(np.zeros((240, 320, 3), dtype=np.uint8))
+
+    with pytest.raises(RuntimeError, match="persistence failed"):
+        ImageProcessingService(on_processed=fail).process_frames((frame,))
+
+
 def test_invalid_rgb_buffer_raises_clear_error() -> None:
     bad_frame = ScreenshotFrame(
         monitor_id=1,

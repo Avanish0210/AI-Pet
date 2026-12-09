@@ -80,7 +80,7 @@ Keep the GUI thread for interaction and rendering. Use a small number of managed
 
 Windows foreground-window APIs identify the active window; OS last-input APIs determine idle duration. `psutil` may enrich process details but does not identify the foreground window. Win32 code stays behind platform-neutral interfaces. Unavailable/protected window metadata becomes an unknown observation and must not crash collection. Sleep/resume and monitoring gaps bound or split sessions; never fill unobserved time by assumption.
 
-Website observation is optional and deferred to an explicit browser integration with user authorization. Window-title collection is configurable and privacy-filtered. Project/task inference may use allowed app/title/workspace mappings, but every inference carries confidence and evidence and can be corrected.
+Website observation is an optional Chrome extension integration with explicit user authorization. It transmits only minimized active-tab metadata after URL filtering and domain exclusions; incognito pages are skipped. Window-title collection is configurable and privacy-filtered. Project/task inference may use allowed app/title/workspace mappings, but every inference carries confidence and evidence and can be corrected.
 
 ## Cross-cutting invariants
 

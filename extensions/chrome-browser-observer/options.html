@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>FocusPaw Browser Observation</title>
+    <style>
+      body { font: 15px system-ui, sans-serif; max-width: 680px; margin: 36px auto; padding: 0 20px; color: #202124; }
+      label { display: block; margin: 18px 0 6px; font-weight: 600; }
+      input[type="password"], textarea { box-sizing: border-box; width: 100%; padding: 10px; }
+      textarea { min-height: 100px; }
+      .row { display: flex; gap: 10px; align-items: center; margin: 18px 0; }
+      button { padding: 9px 16px; }
+      #status { min-height: 1.5em; }
+      .note { color: #555; line-height: 1.5; }
+    </style>
+  </head>
+  <body>
+    <h1>Browser observation</h1>
+    <p class="note">When enabled, FocusPaw reads only the active tab's web URL and title. Passwords, form fields, page contents, fragments, and sensitive URL parameters are not collected. Incognito tabs are skipped.</p>
+    <div class="row"><input id="enabled" type="checkbox"><label for="enabled" style="margin:0">Enable browser observation</label></div>
+    <label for="token">Local FocusPaw authorization token</label>
+    <input id="token" type="password" autocomplete="off">
+    <label for="excluded">Excluded domains (one per line)</label>
+    <textarea id="excluded" placeholder="example.com&#10;private.example.org"></textarea>
+    <p class="note">Communication is restricted to <code>127.0.0.1</code>. Configure the matching extension ID and token in the FocusPaw backend environment.</p>
+    <button id="save">Save settings</button>
+    <p id="status" role="status"></p>
+    <script src="options.js"></script>
+  </body>
+</html>

@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timezone
+from types import SimpleNamespace
 
 from app.monitoring.ocr_engine import OCRResult
 from app.monitoring.screenshot_capture import ScreenshotFrame
 from app.monitoring.screen_observer import ScreenObserver
+import app.monitoring.screen_observer as screen_observer_module
 
 
 class FakeCaptureBackend:
@@ -92,3 +94,44 @@ def test_screen_observer_connects_capture_processing_ocr_vision_and_storage() ->
         assert forwarded == [result]
     finally:
         observer.close()
+
+
+def test_environment_observer_closes_owned_vision_and_repository(monkeypatch) -> None:
+    class OwnedVisionProvider(FakeVisionProvider):
+        def __init__(self, model):
+            self.model_name = model
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+
+    class OwnedRepository(MemoryRepository):
+        def __init__(self):
+            super().__init__()
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+
+    repository = OwnedRepository()
+    providers = []
+
+    def create_provider(model):
+        provider = OwnedVisionProvider(model)
+        providers.append(provider)
+        return provider
+
+    monkeypatch.setenv("FOCUSPAW_VISION_MODEL", "test-vision")
+    monkeypatch.setattr(
+        screen_observer_module,
+        "PostgresScreenObservationRepository",
+        SimpleNamespace(from_environment=lambda: repository),
+    )
+    monkeypatch.setattr(screen_observer_module, "OllamaVisionProvider", create_provider)
+
+    observer = ScreenObserver.from_environment()
+    observer.close()
+    observer.close()
+
+    assert providers[0].closed
+    assert repository.closed
