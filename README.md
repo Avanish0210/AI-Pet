@@ -143,7 +143,9 @@ screen_observer = ScreenObserver.from_environment(
 )
 ```
 
-Browser events received by FastAPI already use this collector. Start and stop Screen/Application observers under the product's explicit monitoring controls. Activity Analysis receives normalized envelopes through `process_observation`; this repository does not yet contain the Activity Analyzer itself.
+FastAPI wires browser and foreground application events to the shared collector during startup. Screenshot capture is also wired, but starts only when `ENABLE_SCREENSHOTS=true`; it remains disabled by default. `FOCUSPAW_APPLICATION_OBSERVATION_ENABLED` can disable foreground application polling. All observers are stopped during FastAPI shutdown.
+
+Activity Analysis receives normalized envelopes through `process_observation` when an analyzer is assigned to `app.state.activity_analyzer`. This repository does not yet contain the Activity Analyzer implementation; without an injected analyzer, FastAPI logs a warning and collected events are not analyzed.
 
 ## Application observation
 
