@@ -8,7 +8,7 @@ import pytest
 from app.monitoring.image_processing import ProcessedImage
 from app.monitoring.models.screen_observation import ScreenObservation
 from app.monitoring.observation_processor import ObservationProcessor
-from app.monitoring.ocr_engine import OCRResult
+from app.monitoring.ocr_engine import OCRResult, OCRWord, TextRegion
 from app.monitoring.vision_analyzer import VisionAnalysisResult, VisualElement
 
 
@@ -119,6 +119,42 @@ def test_processor_accepts_vision_only_screen_with_no_ocr() -> None:
     assert observation is not None
     assert observation.ocr_text == ""
     assert observation.vision_summary.startswith("A productivity dashboard")
+
+
+def test_processor_accepts_long_ocr_word_within_region_limit() -> None:
+    text = "x" * 512
+    word = OCRWord(
+        text=text,
+        x=0,
+        y=0,
+        width=500,
+        height=20,
+        screen_x=0,
+        screen_y=0,
+        screen_width=1200,
+        screen_height=40,
+        confidence=90,
+    )
+    region = TextRegion(
+        text=text,
+        x=0,
+        y=0,
+        width=500,
+        height=20,
+        screen_x=0,
+        screen_y=0,
+        screen_width=1200,
+        screen_height=40,
+        confidence=90,
+        words=(word,),
+    )
+    ocr = replace(make_ocr(text), words=(word,), regions=(region,))
+    processor = ObservationProcessor(MemoryRepository())
+
+    observation = processor.process(make_image(), ocr, None)
+
+    assert observation is not None
+    assert observation.ocr_regions[0].words[0].text == text
 
 
 def test_processor_rejects_mismatched_sources() -> None:

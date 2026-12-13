@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from datetime import datetime, timezone
 
+import httpx
 import pytest
 
 from app.monitoring.image_processing import ProcessedImage
@@ -98,6 +99,17 @@ def test_vision_receives_image_and_ocr_context_and_returns_structured_result() -
     assert results == [result]
 
 
+def test_vision_limits_ocr_context_to_fit_configured_model_context() -> None:
+    provider = FakeVisionProvider()
+    analyzer = VisionAnalyzer(provider, minimum_interval_seconds=0)
+    text = "a" * 4000 + "b" * 1000
+
+    analyzer.analyze(make_image(), make_ocr(text))
+
+    assert text[:4000] in provider.calls[0][1]
+    assert text[4000:] not in provider.calls[0][1]
+
+
 def test_duplicate_and_low_change_images_are_skipped() -> None:
     provider = FakeVisionProvider()
     analyzer = VisionAnalyzer(provider, minimum_interval_seconds=0)
@@ -166,4 +178,28 @@ def test_ollama_provider_sends_base64_image_and_schema() -> None:
     assert client.request[0].endswith("/api/chat")
     assert client.request[1]["messages"][0]["images"] == [base64.b64encode(b"image bytes").decode()]
     assert client.request[1]["format"]["type"] == "object"
+    assert client.request[1]["options"]["num_ctx"] == 8192
+
+
+def test_ollama_provider_surfaces_model_runner_error() -> None:
+    class FakeClient:
+        def post(self, url, *, json, timeout):
+            return httpx.Response(
+                500,
+                json={
+                    "error": (
+                        "llama-server process has terminated: "
+                        "unknown model architecture: 'mllama'"
+                    )
+                },
+                request=httpx.Request("POST", url),
+            )
+
+    provider = OllamaVisionProvider(model="local-vision", client=FakeClient())  # type: ignore[arg-type]
+
+    with pytest.raises(
+        VisionProviderUnavailable,
+        match=r"HTTP 500.*unknown model architecture.*mllama",
+    ):
+        provider.analyze(b"image bytes", "describe screen")
 

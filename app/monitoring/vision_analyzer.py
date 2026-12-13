@@ -134,7 +134,7 @@ class OllamaVisionProvider:
             ],
             "format": _VISION_JSON_SCHEMA,
             "stream": False,
-            "options": {"temperature": 0},
+            "options": {"temperature": 0, "num_ctx": 8192},
         }
         try:
             response = self._client.post(
@@ -156,8 +156,21 @@ class OllamaVisionProvider:
             )
         try:
             response.raise_for_status()
+        except httpx.HTTPStatusError as exc:
+            try:
+                body = response.json()
+            except ValueError:
+                body = {}
+            detail = body.get("error") if isinstance(body, dict) else None
+            if isinstance(detail, str):
+                detail = " ".join(detail.split())[:300]
+            message = f"Ollama vision request failed with HTTP {response.status_code}"
+            if detail:
+                message = f"{message}: {detail}"
+            raise VisionProviderUnavailable(f"{message}.") from exc
+        try:
             payload = response.json()
-        except (httpx.HTTPError, ValueError) as exc:
+        except ValueError as exc:
             raise VisionAnalysisError("Ollama returned an invalid response.") from exc
 
         message = payload.get("message")
@@ -182,7 +195,7 @@ class VisionAnalyzer:
         *,
         minimum_change_ratio: float = 0.02,
         minimum_interval_seconds: float = 10.0,
-        max_ocr_characters: int = 8000,
+        max_ocr_characters: int = 4000,
         on_result: Callable[[VisionAnalysisResult], None] | None = None,
     ) -> None:
         if not 0 <= minimum_change_ratio <= 1:

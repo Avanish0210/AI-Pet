@@ -25,7 +25,7 @@ ScreenType = Literal[
 class ObservationWord(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    text: str = Field(min_length=1, max_length=300)
+    text: str = Field(min_length=1, max_length=5000)
     x: int = Field(ge=0)
     y: int = Field(ge=0)
     width: int = Field(gt=0)
