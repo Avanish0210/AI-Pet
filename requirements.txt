@@ -26,6 +26,14 @@ APScheduler>=3.10,<4.0
 
 # HTTP Communication
 httpx>=0.27,<1.0
+websockets>=13,<16
+
+# Local Voice Engine: microphone/speaker I/O and offline speech models
+sounddevice>=0.5,<1.0
+faster-whisper>=1.1,<2.0
+# faster-whisper 1.2.1 passes metadata_errors to av.open(); PyAV 19 removed it.
+av>=11,<19
+piper-tts>=1.9,<2.0
 
 # Environment Configuration
 pydantic>=2.9,<3.0

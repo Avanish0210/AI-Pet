@@ -81,7 +81,14 @@ def test_period_summary_has_deterministic_fallback_and_references():
     activity = make_activity()
     persist_activity(repo, activity)
     episode = MemoryIngestionService(repo).ingest(activity)
-    summary = MemorySummarizationService(repo, timezone_name="Asia/Kolkata", llm=None).summarize("day", date(2026, 12, 17))
+    class DisabledSummarizer:
+        @staticmethod
+        def summarize(_period, _episodes):
+            return None
+
+    summary = MemorySummarizationService(repo, timezone_name="Asia/Kolkata", llm=DisabledSummarizer()).summarize(
+        "day", date(2026, 12, 17)
+    )
     assert summary.supporting_memory_ids == [episode.id]
     assert "Development" in summary.content
 

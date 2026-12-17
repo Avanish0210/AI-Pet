@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timezone
+import threading
 
 from fastapi.testclient import TestClient
 
@@ -142,3 +144,58 @@ def test_lifespan_keeps_screen_capture_disabled_by_default(monkeypatch) -> None:
         assert main.app.state.screen_observer is None
 
     assert main.app.state.application_observer is None
+
+
+def test_lifespan_starts_opted_in_handsfree_voice_listener(monkeypatch):
+    class FakeApplicationObserver:
+        def __init__(self, *, config, on_event):
+            pass
+
+        def start(self):
+            pass
+
+        def stop(self):
+            pass
+
+    class FakeAnalyzer:
+        def close(self):
+            pass
+
+    started = threading.Event()
+    instances = []
+
+    class FakeVoiceEngine:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+            self.closed = False
+            instances.append(self)
+
+        async def run_handsfree(self):
+            started.set()
+            await asyncio.Future()
+
+        async def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(main, "ApplicationObserver", FakeApplicationObserver)
+    monkeypatch.setattr(main, "VoiceEngine", FakeVoiceEngine)
+    monkeypatch.setattr(main, "voice_from_environment", lambda: (object(), object()))
+    monkeypatch.setattr(main, "browser_config", BrowserObservationConfig(enabled=False))
+    monkeypatch.setenv("DATABASE_URL", "")
+    monkeypatch.setenv("ENABLE_SCREENSHOTS", "false")
+    monkeypatch.setenv("FOCUSPAW_VOICE_ENGINE_ENABLED", "true")
+    main.app.state.brain_service = object()
+    main.app.state.activity_analyzer = FakeAnalyzer()
+
+    try:
+        with TestClient(main.app):
+            assert started.wait(2)
+            assert main.app.state.voice_engine_enabled is True
+            assert main.app.state.voice_engine is instances[0]
+            assert not main.app.state.voice_engine_task.done()
+        assert instances[0].closed
+        assert main.app.state.voice_engine is None
+        assert main.app.state.voice_engine_task is None
+    finally:
+        main.app.state.brain_service = None
+        main.app.state.activity_analyzer = None

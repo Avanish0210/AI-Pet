@@ -24,6 +24,10 @@ from app.brain.api import create_brain_router
 from app.brain.providers.manager import build_provider_from_environment
 from app.brain.service import BrainService
 from app.brain.voice import VoiceConfigurationError, voice_from_environment
+from app.voice_engine.api import create_voice_router
+from app.voice_engine.brain_connector import BrainWebSocketClient
+from app.voice_engine.config import VoiceEngineConfig
+from app.voice_engine.engine import VoiceEngine
 from app.monitoring.browser_observation.api import create_browser_router
 from app.monitoring.browser_observation.config import BrowserObservationConfig
 from app.monitoring.browser_observation.observer import BrowserObserver
@@ -67,6 +71,8 @@ async def lifespan(_app: FastAPI):
     activity_analyzer = None
     memory_repository = None
     brain_provider_manager = None
+    voice_engine = None
+    voice_task = None
     try:
         if _app.state.activity_analyzer is None and os.environ.get("DATABASE_URL"):
             memory_ingestion = None
@@ -134,6 +140,34 @@ async def lifespan(_app: FastAPI):
             logger.exception("Local voice adapters could not initialize")
             _app.state.brain_stt = None
             _app.state.brain_tts = None
+        _app.state.voice_engine_enabled = _env_flag("FOCUSPAW_VOICE_ENGINE_ENABLED", default=False)
+        if _app.state.voice_engine_enabled:
+            try:
+                voice_config = VoiceEngineConfig.from_environment()
+            except (TypeError, ValueError):
+                logger.exception("Voice Engine configuration is invalid; hands-free voice remains disabled")
+                voice_config = None
+                _app.state.voice_engine_enabled = False
+            if voice_config is not None and (
+                    _app.state.brain_service is None or _app.state.brain_stt is None
+                    or _app.state.brain_tts is None or not voice_config.speak_replies):
+                logger.error("Hands-free voice needs the AI Brain, local STT, and local TTS; it remains disabled")
+                _app.state.voice_engine_enabled = False
+            elif voice_config is not None:
+                voice_engine = VoiceEngine(
+                    stt=_app.state.brain_stt,
+                    brain=BrainWebSocketClient(
+                        os.getenv("FOCUSPAW_BRAIN_WS_URL", "ws://127.0.0.1:8000/brain/ws"),
+                        timeout_seconds=float(os.getenv("FOCUSPAW_BRAIN_TIMEOUT_SECONDS", "300")),
+                    ),
+                    tts=_app.state.brain_tts,
+                    config=voice_config,
+                )
+                _app.state.voice_engine = voice_engine
+                voice_task = asyncio.create_task(voice_engine.run_handsfree())
+                _app.state.voice_engine_task = voice_task
+                voice_task.add_done_callback(_voice_task_finished)
+                logger.info("Hands-free Voice Engine started with local speech providers")
 
         application_observer = ApplicationObserver(
             config=ApplicationObservationConfig(
@@ -172,6 +206,20 @@ async def lifespan(_app: FastAPI):
 
         yield
     finally:
+        if voice_task is not None and not voice_task.done():
+            voice_task.cancel()
+            try:
+                await voice_task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                logger.exception("Voice Engine listener stopped with an error")
+        if voice_engine is not None:
+            try:
+                await voice_engine.close()
+            except Exception:
+                logger.exception("Could not stop Voice Engine")
+
         if expiry_task is not None:
             expiry_task.cancel()
             try:
@@ -214,6 +262,9 @@ async def lifespan(_app: FastAPI):
         _app.state.brain_provider_manager = None
         _app.state.brain_stt = None
         _app.state.brain_tts = None
+        _app.state.voice_engine = None
+        _app.state.voice_engine_task = None
+        _app.state.voice_engine_enabled = False
         if memory_repository is not None:
             try:
                 await asyncio.to_thread(memory_repository.close)
@@ -242,6 +293,9 @@ app.state.brain_service = None
 app.state.brain_provider_manager = None
 app.state.brain_stt = None
 app.state.brain_tts = None
+app.state.voice_engine_enabled = False
+app.state.voice_engine = None
+app.state.voice_engine_task = None
 app.state.application_observer = None
 app.state.screen_observer = None
 browser_observer = BrowserObserver(browser_config, on_event=observation_collector.collect)
@@ -249,6 +303,7 @@ app.state.browser_observer = browser_observer
 app.include_router(create_browser_router(browser_observer, browser_config))
 app.include_router(create_memory_router())
 app.include_router(create_brain_router())
+app.include_router(create_voice_router())
 
 allowed_origins = [
     "http://localhost:5173",
@@ -264,3 +319,11 @@ app.add_middleware(
     allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type"],
 )
+
+
+def _voice_task_finished(task: asyncio.Task) -> None:
+    if task.cancelled():
+        return
+    error = task.exception()
+    if error is not None:
+        logger.error("Hands-free Voice Engine stopped (%s)", type(error).__name__)
