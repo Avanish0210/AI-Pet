@@ -15,10 +15,15 @@ from app.monitoring.application_observation.config import ApplicationObservation
 from app.monitoring.application_observation.observer import ApplicationObserver
 from app.monitoring.activity_analyzer.analyzer import ActivityAnalyzer
 from app.monitoring.memory_engine.repository import MemoryRepository
+from app.monitoring.memory_engine.api import create_memory_router
 from app.monitoring.memory_engine.services import (
     MemoryContextBuilder, MemoryIngestionService, MemoryRetrievalService,
     MemoryRetentionService, MemorySummarizationService,
 )
+from app.brain.api import create_brain_router
+from app.brain.providers.manager import build_provider_from_environment
+from app.brain.service import BrainService
+from app.brain.voice import VoiceConfigurationError, voice_from_environment
 from app.monitoring.browser_observation.api import create_browser_router
 from app.monitoring.browser_observation.config import BrowserObservationConfig
 from app.monitoring.browser_observation.observer import BrowserObserver
@@ -61,6 +66,7 @@ async def lifespan(_app: FastAPI):
     screen_observer = None
     activity_analyzer = None
     memory_repository = None
+    brain_provider_manager = None
     try:
         if _app.state.activity_analyzer is None and os.environ.get("DATABASE_URL"):
             memory_ingestion = None
@@ -105,6 +111,29 @@ async def lifespan(_app: FastAPI):
                 "DATABASE_URL is required when authenticated browser observation is enabled"
             )
         activity_analyzer = _app.state.activity_analyzer
+
+        if _app.state.brain_service is None and os.getenv("FOCUSPAW_BRAIN_MODEL", "").strip():
+            try:
+                brain_provider_manager = build_provider_from_environment()
+                _app.state.brain_provider_manager = brain_provider_manager
+                _app.state.brain_service = BrainService(
+                    brain_provider_manager.provider,
+                    retrieval_service=_app.state.memory_retrieval,
+                    max_tokens=int(os.getenv("FOCUSPAW_BRAIN_MAX_TOKENS", "900")),
+                )
+            except Exception:
+                logger.exception("AI Brain could not initialize; monitoring will continue")
+                if brain_provider_manager is not None:
+                    await brain_provider_manager.close()
+                    brain_provider_manager = None
+                _app.state.brain_provider_manager = None
+                _app.state.brain_service = None
+        try:
+            _app.state.brain_stt, _app.state.brain_tts = voice_from_environment()
+        except (VoiceConfigurationError, ValueError):
+            logger.exception("Local voice adapters could not initialize")
+            _app.state.brain_stt = None
+            _app.state.brain_tts = None
 
         application_observer = ApplicationObserver(
             config=ApplicationObservationConfig(
@@ -181,11 +210,20 @@ async def lifespan(_app: FastAPI):
         _app.state.memory_context_builder = None
         _app.state.memory_summarization = None
         _app.state.memory_retention = None
+        _app.state.brain_service = None
+        _app.state.brain_provider_manager = None
+        _app.state.brain_stt = None
+        _app.state.brain_tts = None
         if memory_repository is not None:
             try:
                 await asyncio.to_thread(memory_repository.close)
             except Exception:
                 logger.exception("Could not close Memory Engine repository")
+        if brain_provider_manager is not None:
+            try:
+                await brain_provider_manager.close()
+            except Exception:
+                logger.exception("Could not close AI Brain provider")
 
 
 app = FastAPI(lifespan=lifespan)
@@ -200,11 +238,17 @@ app.state.memory_retrieval = None
 app.state.memory_context_builder = None
 app.state.memory_summarization = None
 app.state.memory_retention = None
+app.state.brain_service = None
+app.state.brain_provider_manager = None
+app.state.brain_stt = None
+app.state.brain_tts = None
 app.state.application_observer = None
 app.state.screen_observer = None
 browser_observer = BrowserObserver(browser_config, on_event=observation_collector.collect)
 app.state.browser_observer = browser_observer
 app.include_router(create_browser_router(browser_observer, browser_config))
+app.include_router(create_memory_router())
+app.include_router(create_brain_router())
 
 allowed_origins = [
     "http://localhost:5173",
@@ -217,6 +261,6 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=allowed_origins,
     allow_credentials=False,
-    allow_methods=["POST", "OPTIONS"],
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type"],
 )

@@ -24,6 +24,24 @@ def _aware(value: datetime | None) -> datetime | None:
     return value
 
 
+_APPLICATION_ALIASES = {
+    "code": ("code", "code.exe", "visual studio code", "vs code", "vscode", "vscodium"),
+    "chrome": ("chrome", "chrome.exe", "google chrome"),
+    "edge": ("edge", "edge.exe", "msedge.exe", "microsoft edge"),
+    "firefox": ("firefox", "firefox.exe"),
+    "pycharm": ("pycharm", "pycharm64.exe"),
+    "slack": ("slack", "slack.exe"),
+    "teams": ("teams", "teams.exe", "microsoft teams"),
+}
+
+
+def _application_predicate(value: str):
+    canonical = value.casefold().strip()
+    aliases = _APPLICATION_ALIASES.get(canonical, (canonical,))
+    return or_(*(func.lower(EpisodicMemoryRow.applications.cast(String)).like(f"%{alias.casefold()}%")
+                 for alias in aliases))
+
+
 class MemoryRepository:
     def __init__(self, database_url: str | None = None, *, engine: Engine | None = None, create_schema: bool = False):
         if engine is None:
@@ -108,6 +126,9 @@ class MemoryRepository:
                 row.first_observed_at = min(_aware(row.first_observed_at), episode.started_at)
                 row.confidence = max(row.confidence, episode.confidence)
                 row.updated_at = now
+                # The association insert uses SQL Core directly, so make a new
+                # semantic row visible to the FK before inserting its link.
+                s.flush()
                 exists = s.execute(select(semantic_episode_links.c.semantic_memory_id).where(and_(
                     semantic_episode_links.c.semantic_memory_id == row.id,
                     semantic_episode_links.c.episodic_memory_id == episode.id))).first()
@@ -127,13 +148,20 @@ class MemoryRepository:
         if start: stmt = stmt.where(EpisodicMemoryRow.started_at >= start)
         if end: stmt = stmt.where(EpisodicMemoryRow.started_at < end)
         if category: stmt = stmt.where(func.lower(EpisodicMemoryRow.category) == category.casefold())
-        if application: stmt = stmt.where(func.lower(EpisodicMemoryRow.applications.cast(String)).like(f"%{application.casefold()}%"))
+        if application: stmt = stmt.where(_application_predicate(application))
         if domain: stmt = stmt.where(func.lower(EpisodicMemoryRow.domains.cast(String)).like(f"%{domain.casefold()}%"))
         if project: stmt = stmt.where(func.lower(EpisodicMemoryRow.project).contains(project.casefold()))
         if query:
-            term = f"%{query.casefold()}%"
-            stmt = stmt.where(or_(func.lower(EpisodicMemoryRow.description).like(term),
-                func.lower(EpisodicMemoryRow.category).like(term), func.lower(EpisodicMemoryRow.project).like(term)))
+            terms = [token for token in query.casefold().split() if token]
+            matches = []
+            for token in terms:
+                term = f"%{token}%"
+                matches.extend((func.lower(EpisodicMemoryRow.description).like(term),
+                    func.lower(EpisodicMemoryRow.category).like(term), func.lower(EpisodicMemoryRow.project).like(term),
+                    func.lower(EpisodicMemoryRow.applications.cast(String)).like(term),
+                    func.lower(EpisodicMemoryRow.domains.cast(String)).like(term)))
+            if matches:
+                stmt = stmt.where(or_(*matches))
         with Session(self.engine) as s:
             return [self._episode_model(row) for row in s.scalars(stmt).all()]
 
@@ -150,7 +178,7 @@ class MemoryRepository:
         if start: stmt = stmt.where(EpisodicMemoryRow.started_at >= start)
         if end: stmt = stmt.where(EpisodicMemoryRow.started_at < end)
         if category: stmt = stmt.where(func.lower(EpisodicMemoryRow.category) == category.casefold())
-        if application: stmt = stmt.where(func.lower(EpisodicMemoryRow.applications.cast(String)).like(f"%{application.casefold()}%"))
+        if application: stmt = stmt.where(_application_predicate(application))
         if domain: stmt = stmt.where(func.lower(EpisodicMemoryRow.domains.cast(String)).like(f"%{domain.casefold()}%"))
         if project: stmt = stmt.where(func.lower(EpisodicMemoryRow.project).like(f"%{project.casefold()}%"))
         with Session(self.engine) as session:
@@ -208,21 +236,25 @@ class MemoryRepository:
         with Session(self.engine) as s, s.begin():
             row = s.get(EpisodicMemoryRow, memory_id)
             if row is None: return False
-            activity_id = row.activity_id
+            semantic_ids = s.execute(select(semantic_episode_links.c.semantic_memory_id).where(
+                semantic_episode_links.c.episodic_memory_id == memory_id)).scalars().all()
+            summaries = [summary for summary in s.scalars(select(DailyMemorySummaryRow)).all()
+                         if str(memory_id) in (summary.memory_ids or [])]
             s.delete(row)
             # Remove unsupported derived material; summaries with remaining refs are regenerated.
-            for sem in s.scalars(select(SemanticMemoryRow).join(semantic_episode_links).where(
-                semantic_episode_links.c.episodic_memory_id == memory_id)).all():
+            for semantic_id in semantic_ids:
+                sem = s.get(SemanticMemoryRow, semantic_id)
+                if sem is None:
+                    continue
                 s.execute(delete(semantic_episode_links).where(semantic_episode_links.c.semantic_memory_id == sem.id,
                     semantic_episode_links.c.episodic_memory_id == memory_id))
                 count = s.scalar(select(func.count()).select_from(semantic_episode_links).where(semantic_episode_links.c.semantic_memory_id == sem.id)) or 0
                 if not count: s.delete(sem)
-            for summary in s.scalars(select(DailyMemorySummaryRow)).all():
-                if str(memory_id) in (summary.memory_ids or []):
-                    # Deleting a source also deletes its derived summary text so it
-                    # cannot retain information after the supporting record is gone.
-                    s.execute(delete(summary_episode_links).where(summary_episode_links.c.summary_id == summary.id))
-                    s.delete(summary)
+            for summary in summaries:
+                # Deleting a source also deletes its derived summary text so it
+                # cannot retain information after the supporting record is gone.
+                s.execute(delete(summary_episode_links).where(summary_episode_links.c.summary_id == summary.id))
+                s.delete(summary)
             return True
 
     def delete_episodes_before(self, cutoff: datetime) -> int:

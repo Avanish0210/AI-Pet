@@ -8,6 +8,7 @@ import main
 from app.monitoring.application_observation.models.application_event import WindowChangeEvent
 from app.monitoring.application_observation.models.application_info import ApplicationInfo
 from app.monitoring.browser_observation.models import BrowserIdentifiedEvent
+from app.monitoring.browser_observation.config import BrowserObservationConfig
 from app.monitoring.models.screen_observation import ScreenObservation
 
 NOW = datetime(2026, 12, 14, 0, 0, tzinfo=timezone.utc)
@@ -132,6 +133,9 @@ def test_lifespan_keeps_screen_capture_disabled_by_default(monkeypatch) -> None:
     monkeypatch.setattr(main, "ApplicationObserver", FakeApplicationObserver)
     monkeypatch.setattr(main, "ScreenObserver", UnexpectedScreenObserver)
     monkeypatch.setenv("ENABLE_SCREENSHOTS", "false")
+    # Do not let a developer's local .env turn this unit test into a live DB startup.
+    monkeypatch.setenv("DATABASE_URL", "")
+    monkeypatch.setattr(main, "browser_config", BrowserObservationConfig(enabled=False))
 
     with TestClient(main.app):
         assert main.app.state.application_observer.started

@@ -55,4 +55,11 @@ class MemorySearchResult(BaseModel):
     summaries: list[MemorySummary] = Field(default_factory=list)
     insufficient_context: bool = False
     context: str = ""
+    intent: str = "memory_search"
+    timezone_name: str = "UTC"
+    date_start: AwareDatetime | None = None
+    date_end: AwareDatetime | None = None
+    metrics: dict[str, object] = Field(default_factory=dict)
+    provenance: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
 

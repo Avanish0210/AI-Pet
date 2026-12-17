@@ -1,20 +1,24 @@
-from datetime import datetime, timezone, date
+from datetime import date, datetime, timedelta, timezone
 
 from sqlalchemy import create_engine
+from sqlalchemy import event
+from sqlalchemy.pool import StaticPool
 
 from app.database.base import Base
 from app.database.models.activity_record import ActivityRecordRow
-from app.database.models.memory import DailyMemorySummaryRow, EpisodicMemoryRow, SemanticMemoryRow, semantic_episode_links, summary_episode_links
 from app.monitoring.activity_analyzer.models import ActivityRecord
 from app.monitoring.memory_engine.repository import MemoryRepository
 from app.monitoring.memory_engine.services import (
     MemoryContextBuilder, MemoryIngestionService, MemoryRetrievalService,
-    MemorySummarizationService,
+    MemoryQueryUnderstanding, MemoryRetentionService, MemorySummarizationService,
 )
 from app.monitoring.activity_analyzer.analyzer import ActivityAnalyzer
 from app.monitoring.activity_analyzer.repository import SQLAlchemyActivityRecordRepository
 from app.monitoring.observation_collector import ObservationCollector
 from app.monitoring.models.screen_observation import ScreenObservation
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from app.monitoring.memory_engine.api import create_memory_router
 
 
 def make_activity(*, category="Development", app="VS Code", started_at=None):
@@ -26,7 +30,10 @@ def make_activity(*, category="Development", app="VS Code", started_at=None):
 
 
 def setup_repository():
-    engine = create_engine("sqlite+pysqlite:///:memory:")
+    engine = create_engine("sqlite+pysqlite:///:memory:", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    @event.listens_for(engine, "connect")
+    def enable_foreign_keys(connection, _record):
+        connection.execute("PRAGMA foreign_keys=ON")
     Base.metadata.create_all(engine, tables=[ActivityRecordRow.__table__])
     repo = MemoryRepository(engine=engine)
     repo.create_schema()
@@ -90,7 +97,10 @@ def test_deletion_removes_unreferenced_derived_semantics():
 
 
 def test_collector_analyzer_memory_retrieval_pipeline():
-    engine = create_engine("sqlite+pysqlite:///:memory:")
+    engine = create_engine("sqlite+pysqlite:///:memory:", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    @event.listens_for(engine, "connect")
+    def enable_foreign_keys(connection, _record):
+        connection.execute("PRAGMA foreign_keys=ON")
     Base.metadata.create_all(engine, tables=[ActivityRecordRow.__table__])
     memory_repo = MemoryRepository(engine=engine)
     memory_repo.create_schema()
@@ -108,4 +118,78 @@ def test_collector_analyzer_memory_retrieval_pipeline():
     result = MemoryRetrievalService(memory_repo).search(category="Development")
     assert len(result.episodic) == 1
     assert result.episodic[0].sources == ["screen"]
+
+
+def test_confirmed_natural_language_queries_have_no_residual_question_filters():
+    parser = MemoryQueryUnderstanding("Asia/Kolkata")
+    now = datetime(2026, 12, 17, 10, tzinfo=timezone.utc)
+    today = parser.parse("what happened today", now=now)
+    app_usage = parser.parse("application usage", now=now)
+    vague = parser.parse("what was I doing", now=now)
+    code_exe = parser.parse("how much time did I spend in Code.exe?", now=now)
+    assert today["query"] is None
+    assert app_usage["query"] is None and app_usage["intent"] == "application_usage"
+    assert vague["query"] is None
+    assert code_exe["application"] == "code"
+    assert code_exe["intent"] == "activity_aggregation"
+
+
+def test_query_understanding_temporal_ranges_and_comparison():
+    parser = MemoryQueryUnderstanding("Asia/Kolkata")
+    now = datetime(2026, 12, 17, 10, tzinfo=timezone.utc)
+    absolute = parser.parse("what happened from 2026-12-10 to 2026-12-12", now=now)
+    clock = parser.parse("what did I do today from 9am to 11am", now=now)
+    compare = parser.parse("compare last week and this week", now=now)
+    assert absolute["end"] - absolute["start"] == timedelta(days=3)
+    assert clock["end"] - clock["start"] == timedelta(hours=2)
+    assert compare["intent"] == "historical_comparison"
+    assert len(compare["comparison"]) == 4
+
+
+def test_retrieve_dispatches_aggregation_application_usage_and_comparison():
+    repo = setup_repository()
+    activity = make_activity()
+    persist_activity(repo, activity)
+    MemoryIngestionService(repo).ingest(activity)
+    retrieval = MemoryRetrievalService(repo)
+    aggregation = retrieval.retrieve("how much time did I spend coding?")
+    usage = retrieval.retrieve("what applications did I use?")
+    comparison = retrieval.retrieve("compare last week and this week")
+    assert aggregation.intent == "activity_aggregation"
+    assert aggregation.metrics["duration_seconds"] == 1800
+    assert usage.intent == "application_usage"
+    assert usage.metrics["application_usage"][0]["application"] == "VS Code"
+    assert comparison.intent == "historical_comparison"
+    assert comparison.metrics["first_period"]["activity_count"] == 0
+
+
+def test_vague_today_and_activity_questions_retrieve_records():
+    repo = setup_repository()
+    activity = make_activity(started_at=datetime.now(timezone.utc))
+    persist_activity(repo, activity)
+    MemoryIngestionService(repo).ingest(activity)
+    retrieval = MemoryRetrievalService(repo)
+    today = retrieval.retrieve("what happened today")
+    vague = retrieval.retrieve("what was I doing")
+    assert len(today.episodic) == 1 and today.intent == "historical_activity"
+    assert len(vague.episodic) == 1 and not vague.insufficient_context
+
+
+def test_local_memory_api_returns_provenance_and_deletes_episode():
+    repo = setup_repository()
+    activity = make_activity()
+    persist_activity(repo, activity)
+    episode = MemoryIngestionService(repo).ingest(activity)
+    api = FastAPI()
+    api.state.memory_retrieval = MemoryRetrievalService(repo)
+    api.state.memory_context_builder = MemoryContextBuilder(api.state.memory_retrieval)
+    api.state.memory_retention = MemoryRetentionService(repo)
+    api.include_router(create_memory_router())
+    with TestClient(api) as client:
+        response = client.get("/memory/search", params={"q": "Development"})
+        assert response.status_code == 200
+        assert response.json()["provenance"]
+        removed = client.delete(f"/memory/episodes/{episode.id}")
+        assert removed.status_code == 200
+        assert client.get("/memory/search", params={"q": "Development"}).json()["insufficient_context"]
 

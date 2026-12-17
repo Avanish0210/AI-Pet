@@ -8,7 +8,7 @@ FocusPaw is a local-first personal AI desktop companion that observes permitted 
 
 ## Status
 
-Screenshot capture, image processing, OCR, local vision analysis, structured PostgreSQL screen observations, foreground application metadata observation, browser observation, the shared Observation Collector, and deterministic Activity Analyzer are implemented. The desktop UI and more advanced AI analysis remain future work.
+Screenshot capture, image processing, OCR, local vision analysis, structured PostgreSQL screen observations, foreground application metadata observation, browser observation, the shared Observation Collector, deterministic Activity Analyzer, Memory Engine, and the AI Brain text/voice API are implemented. The desktop UI and continuous/background voice interaction remain future work.
 
 ## Principles
 
@@ -158,7 +158,7 @@ Observations with the same category are correlated while they arrive within the 
 
 Memory tables live in the same PostgreSQL database as `activity_records`. They are initialized during application startup and can also be created with the SQL migration in [`app/database/migrations/001_memory_engine.sql`](app/database/migrations/001_memory_engine.sql). Daily, weekly, and monthly summaries preserve their episode references. A configured local Ollama model may summarize facts; when it is unavailable, the service generates a deterministic summary from stored categories, durations, and application names. Set `FOCUSPAW_MEMORY_MODEL` to enable Ollama and `FOCUSPAW_TIMEZONE` to interpret calendar periods. Summaries are regenerated only when their source fingerprint changes.
 
-`MemoryRetrievalService.search()` supports date bounds, category, application, domain, project, and keyword filters. `MemoryContextBuilder.build()` returns structured memories and a bounded context, with an insufficient-context flag when no evidence matches. Deterministic intent/date parsing supports common relative periods; callers can use `search()` with explicit UTC bounds for custom ranges. Vector search and numerical comparison answers are not implemented yet. Set `FOCUSPAW_MEMORY_RETENTION_DAYS` to a positive number to remove older episodic and derived memory records at startup; zero retains them indefinitely. The FastAPI app exposes the ingestion, retrieval, context, summary, and retention services on `app.state` for future chat integration.
+`MemoryRetrievalService.search()` supports date bounds, category, application, domain, project, and keyword filters. Natural query retrieval dispatches factual activity totals, application-use totals, and recognized week/month comparisons to SQL-backed aggregation. Results include the parsed intent, timezone, date bounds, supporting IDs, metrics, and warnings; this is a retrieval contract, not an AI-generated answer. The loopback-only FastAPI endpoints are `GET /memory/search?q=...`, `GET /memory/context?q=...`, `GET /memory/summary?period=day|week|month&anchor=YYYY-MM-DD`, and `DELETE /memory/episodes/{memory_id}`. Date parsing handles common relative periods, weekdays, ISO dates/ranges, and clock ranges. For other custom ranges, use `MemoryRetrievalService.search()` with explicit UTC bounds. Vector search and fuzzy/typo matching are not implemented. Set `FOCUSPAW_MEMORY_RETENTION_DAYS` to a positive number to remove older episodic and derived memory records at startup; zero retains them indefinitely. The FastAPI app exposes the ingestion, retrieval, context, summary, and retention services on `app.state` for future chat integration.
 
 ## Application observation
 
@@ -197,3 +197,20 @@ uvicorn main:app --host 127.0.0.1 --port 8000
 Load the extension directory as an unpacked extension in Chrome. Copy its displayed extension ID, set `FOCUSPAW_BROWSER_EXTENSION_ID` to that ID, and set `FOCUSPAW_BROWSER_EXTENSION_TOKEN` to a random token of at least 32 characters before starting the backend. The token can be generated locally with `python -c "import secrets; print(secrets.token_urlsafe(32))"`. In the extension options, paste the same token, set excluded domains if needed, and enable observation. Optional backend settings are `FOCUSPAW_BROWSER_OBSERVATION_ENABLED=false`, `FOCUSPAW_BROWSER_EXCLUDED_DOMAINS=example.com,private.example`, and `FOCUSPAW_BROWSER_STALE_TIMEOUT_SECONDS=90`.
 
 The Python observer emits dataclasses for browser identification, active-tab changes, navigation, and website-usage sessions. Sessions use monotonic durations and end at the last authenticated heartbeat after disconnect, so offline time is not charged. Browser events flow through the shared Observation Collector and reach the injected Activity Analyzer when configured. No additional database is used.
+
+## AI Agent Brain
+
+[`app/brain/`](app/brain/) provides the conversational layer over Memory Engine. It classifies requests, retrieves personal history through the existing memory service, puts evidence and provenance into a bounded prompt, streams text, and returns structured intent, date range, timezone, metrics, warnings, and provenance. Conversation turns are ephemeral, capped, and expire after an idle period; they are not written to long-term memory. Personal-history answers use retrieved evidence and acknowledge missing or insufficient data.
+
+The Brain currently uses Ollama only. Brain, Memory summaries, and Vision analysis share `FOCUSPAW_OLLAMA_BASE_URL`; their model names are configured independently because the vision model must support images. Configure models already installed in Ollama; FocusPaw does not download them. Other LLM providers can be added later behind the provider interface. Loopback-only routes are `GET /brain/health`, `POST /brain/chat`, `POST /brain/chat/stream` (Server-Sent Events), `POST /brain/voice`, and `WS /brain/ws`. The WebSocket supports streamed text, push-to-talk WAV input, optional returned WAV output, cancellation, and query replacement. Continuous listening and desktop interaction capture are not implemented.
+
+Example local configuration:
+
+```dotenv
+FOCUSPAW_BRAIN_MODEL=qwen2.5:7b
+FOCUSPAW_MEMORY_MODEL=qwen3:8b
+FOCUSPAW_VISION_MODEL=qwen2.5vl:3b
+FOCUSPAW_OLLAMA_BASE_URL=http://127.0.0.1:11434
+```
+
+Voice is optional and local-only. Install `faster-whisper`, set `FOCUSPAW_STT_MODEL_PATH` to an existing model directory, and configure `FOCUSPAW_STT_PROVIDER=faster-whisper` for push-to-talk transcription. For speech output, configure an installed Piper executable and voice model using `FOCUSPAW_TTS_PROVIDER=piper` and `FOCUSPAW_TTS_MODEL_PATH`. Models are not downloaded automatically. Continuous listening, incremental speech playback, and persistent chat history are not implemented.

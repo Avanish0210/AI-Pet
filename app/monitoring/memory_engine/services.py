@@ -103,42 +103,138 @@ class MemorySummarizationService:
 
 
 class MemoryQueryUnderstanding:
-    """Small deterministic intent/date/entity parser; numbers stay SQL-derived."""
-    def __init__(self, timezone_name: str = "UTC"): self.zone = ZoneInfo(timezone_name)
+    """Deterministic parser for common memory queries and temporal filters."""
+
+    def __init__(self, timezone_name: str = "UTC"):
+        self.zone = ZoneInfo(timezone_name)
+        self.timezone_name = timezone_name
 
     def parse(self, query: str, *, now: datetime | None = None) -> dict[str, object]:
         local_now = (now or datetime.now(timezone.utc)).astimezone(self.zone)
         q = query.casefold()
+        today = local_now.date()
         start = end = None
-        if "yesterday" in q:
-            d = local_now.date() - timedelta(days=1); start = datetime.combine(d, time.min, self.zone); end = start + timedelta(days=1)
+        comparison = None
+
+        def bounds(first_day: date, days: int) -> tuple[datetime, datetime]:
+            left = datetime.combine(first_day, time.min, self.zone)
+            return left, left + timedelta(days=days)
+
+        this_week, _ = bounds(today - timedelta(days=today.weekday()), 7)
+        last_week = this_week - timedelta(days=7)
+        this_month = today.replace(day=1)
+        last_month = (this_month - timedelta(days=1)).replace(day=1)
+        next_month = (this_month.replace(day=28) + timedelta(days=4)).replace(day=1)
+
+        if any(token in q for token in ("compare", " versus ", " vs ", " compared ")):
+            if "week" in q and any(token in q for token in ("last", "previous")):
+                comparison = (*bounds(last_week.date(), 7), *bounds(this_week.date(), 7))
+            elif "month" in q and any(token in q for token in ("last", "previous")):
+                comparison = (*bounds(last_month, (this_month - last_month).days),
+                              *bounds(this_month, (next_month - this_month).days))
+
+        if comparison:
+            start, end = comparison[2], comparison[3]
+        elif match := re.search(r"\b(?:past|last)\s+(\d+)\s+(hours?|days?|weeks?)\b", q):
+            amount, unit = int(match.group(1)), match.group(2)
+            delta = timedelta(hours=amount) if unit.startswith("hour") else timedelta(days=amount * (7 if unit.startswith("week") else 1))
+            start, end = local_now - delta, local_now
+        elif "yesterday" in q:
+            start, end = bounds(today - timedelta(days=1), 1)
         elif "today" in q:
-            d = local_now.date(); start = datetime.combine(d, time.min, self.zone); end = start + timedelta(days=1)
-        elif "last week" in q:
-            d = local_now.date() - timedelta(days=local_now.weekday() + 7); start = datetime.combine(d, time.min, self.zone); end = start + timedelta(days=7)
-        elif "last month" in q:
-            d = local_now.date().replace(day=1) - timedelta(days=1); d = d.replace(day=1)
-            start = datetime.combine(d, time.min, self.zone); end = datetime.combine(local_now.date().replace(day=1), time.min, self.zone)
-        elif "this week" in q:
-            d = local_now.date() - timedelta(days=local_now.weekday()); start = datetime.combine(d, time.min, self.zone); end = start + timedelta(days=7)
-        category = next((c for c in ("Development", "Research", "Communication", "Writing", "Design", "Media", "Browsing") if c.casefold() in q), None)
+            start, end = bounds(today, 1)
+        elif "last week" in q or "previous week" in q:
+            start, end = bounds(last_week.date(), 7)
+        elif "this week" in q or "week so far" in q:
+            start, end = this_week, local_now
+        elif "last month" in q or "previous month" in q:
+            start, end = bounds(last_month, (this_month - last_month).days)
+        elif "this month" in q or "month so far" in q:
+            start, end = bounds(this_month, (today - this_month).days + 1)
+        elif date_match := re.search(r"\b(\d{4}-\d{2}-\d{2})(?:\s+(?:to|through|until|and)\s+(\d{4}-\d{2}-\d{2}))?\b", q):
+            try:
+                first = date.fromisoformat(date_match.group(1))
+                last = date.fromisoformat(date_match.group(2)) if date_match.group(2) else first
+                if last < first:
+                    first, last = last, first
+                start, end = bounds(first, (last - first).days + 1)
+            except ValueError:
+                pass
+        elif weekday_match := re.search(r"\b(?:on\s+)?(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b", q):
+            weekday_numbers = {name: i for i, name in enumerate(("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"))}
+            days_back = (today.weekday() - weekday_numbers[weekday_match.group(1)]) % 7
+            if days_back == 0 and f"last {weekday_match.group(1)}" in q:
+                days_back = 7
+            start, end = bounds(today - timedelta(days=days_back), 1)
+
+        clock_match = re.search(r"\b(?:from\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)\s+(?:to|through|-)\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b", q)
+        if clock_match:
+            def parse_clock(hour_text, minute_text, meridiem):
+                hour, minute = int(hour_text), int(minute_text or 0)
+                if hour < 1 or hour > 12 or minute > 59:
+                    raise ValueError
+                return time(hour % 12 + (12 if meridiem == "pm" else 0), minute)
+            try:
+                local_day = start.date() if start else today
+                start = datetime.combine(local_day, parse_clock(clock_match.group(1), clock_match.group(2), clock_match.group(3)), self.zone)
+                end = datetime.combine(local_day, parse_clock(clock_match.group(4), clock_match.group(5), clock_match.group(6)), self.zone)
+                if end <= start:
+                    end += timedelta(days=1)
+            except ValueError:
+                pass
+
+        category = next((name for name in ("Development", "Research", "Communication", "Writing", "Design", "Media", "Browsing") if name.casefold() in q), None)
         if category is None:
-            if any(term in q for term in ("coding", "programming", "developing", "software")): category = "Development"
-            elif any(term in q for term in ("researching", "research")): category = "Research"
-        apps = ("Visual Studio Code", "VS Code", "Chrome", "Firefox", "Edge", "PyCharm", "Slack", "Teams")
-        app = next((a for a in apps if a.casefold() in q), None)
-        stop_words = {"what", "was", "were", "did", "do", "i", "my", "me", "the", "a", "an", "in", "on", "at", "for", "to", "of", "and", "how", "much", "time", "spend", "spent", "have", "been", "recently", "yesterday", "today", "week", "month", "last", "this"}
-        entity_words = {word.casefold() for word in re.findall(r"[a-z0-9]+", app or "")}
-        entity_words.update(word.casefold() for word in re.findall(r"[a-z0-9]+", category or ""))
-        search_terms = [word for word in re.findall(r"[a-z0-9]+", query.casefold())
-                        if word not in stop_words and word not in entity_words]
-        if category:
-            search_terms = [word for word in search_terms if word not in {"coding", "programming", "developing", "software", "researching", "research"}]
-        if any(term in q for term in ("compare", "changed", "change", "compared")):
+            if any(term in q for term in ("coding", "programming", "developing", "software", "developer")):
+                category = "Development"
+            elif any(term in q for term in ("researching", "research")):
+                category = "Research"
+
+        aliases = {
+            "code": ("visual studio code", "vs code", "vscode", "vscodium", "code.exe", "code"),
+            "chrome": ("google chrome", "chrome.exe", "chrome"),
+            "edge": ("microsoft edge", "msedge.exe", "edge.exe", "edge"),
+            "firefox": ("firefox.exe", "firefox"), "pycharm": ("pycharm64.exe", "pycharm"),
+            "slack": ("slack.exe", "slack"), "teams": ("microsoft teams", "teams.exe", "teams"),
+        }
+        app, app_terms = None, set()
+        for canonical, names in aliases.items():
+            found = next((name for name in names if re.search(r"(?<![\w])" + re.escape(name) + r"(?![\w])", q)), None)
+            if found:
+                app = canonical
+                app_terms.update(re.findall(r"[a-z0-9]+", found))
+                break
+        domain_match = re.search(r"\b(?:[a-z0-9-]+\.)+[a-z]{2,}\b", q)
+        domain = domain_match.group(0).strip(".") if domain_match else None
+        project_match = re.search(r"\bproject\s+(?:named\s+)?([a-z0-9][a-z0-9_.-]{1,})\b", q)
+        project = project_match.group(1) if project_match and project_match.group(1) not in {
+            "was", "were", "have", "has", "had", "am", "is", "are", "working", "worked",
+        } else None
+
+        stop_words = {
+            "what", "happened", "happen", "was", "were", "did", "do", "doing", "i", "my", "me", "the", "a", "an",
+            "in", "on", "at", "for", "to", "of", "and", "how", "much", "time", "spend", "spent", "use", "used",
+            "using", "usage", "application", "applications", "app", "apps", "have", "been", "recently", "today",
+            "yesterday", "week", "month", "last", "this", "past", "from", "through", "between", "versus", "vs",
+            "compare", "compared", "change", "changed", "minutes", "hours", "days", "most", "usually", "regularly",
+            "work", "working", "worked", "activity", "activities", "project", "named", "am", "pm",
+            "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+        }
+        stop_words.update(app_terms)
+        if domain:
+            stop_words.update(re.findall(r"[a-z0-9]+", domain))
+        if project:
+            stop_words.update(re.findall(r"[a-z0-9]+", project))
+        stop_words.update(re.findall(r"\d{4}-\d{2}-\d{2}|\d+", q))
+        stop_words.update(re.findall(r"[a-z0-9]+", category or ""))
+        stop_words.update({"coding", "programming", "developing", "software", "developer", "researching", "research"})
+        search_terms = [word for word in re.findall(r"[a-z0-9]+", q) if word not in stop_words]
+
+        if any(token in q for token in ("compare", "changed", "change", "compared", " versus ")):
             intent = "historical_comparison"
-        elif any(term in q for term in ("how much", "time spent", "spent time", "most use")):
+        elif any(token in q for token in ("how much", "time spent", "spent time", "how long", "duration", "total time")):
             intent = "activity_aggregation"
-        elif "application" in q or "apps" in q:
+        elif "application" in q or "apps" in q or "which apps" in q:
             intent = "application_usage"
         elif "project" in q:
             intent = "project_lookup"
@@ -146,10 +242,21 @@ class MemoryQueryUnderstanding:
             intent = "historical_activity"
         else:
             intent = "memory_search"
-        return {"start": start.astimezone(timezone.utc) if start else None, "end": end.astimezone(timezone.utc) if end else None,
-                "category": category, "application": app, "query": " ".join(search_terms) or None,
-                "intent": intent}
 
+        if comparison:
+            comparison = tuple(value.astimezone(timezone.utc) for value in comparison)
+        return {
+            "start": start.astimezone(timezone.utc) if start else None,
+            "end": end.astimezone(timezone.utc) if end else None,
+            "category": category,
+            "application": app,
+            "domain": domain,
+            "project": project,
+            "query": " ".join(search_terms) or None,
+            "intent": intent,
+            "comparison": comparison,
+            "timezone_name": self.timezone_name,
+        }
 
 class MemoryRetrievalService:
     def __init__(self, repository: MemoryRepository, *, timezone_name: str = "UTC",
@@ -158,17 +265,72 @@ class MemoryRetrievalService:
         self.semantic_search = semantic_search
 
     def retrieve(self, query: str, *, limit: int = 20) -> MemorySearchResult:
-        filters = self.understanding.parse(query)
-        filters.pop("intent", None)
-        episodes = self.repository.query_episodes(**filters, limit=min(500, limit))
-        sem = self.semantic_search.search(query, limit=min(20, limit)) if self.semantic_search else self.repository.list_semantic(query=query, limit=min(20, limit))
-        summaries = []
-        if filters["start"] and filters["end"]:
-            summaries = self.repository.list_summaries(start=filters["start"], end=filters["end"])
-        insufficient = not episodes and not sem and not summaries
-        context = self._context(episodes, sem, summaries, max_chars=6000)
-        return MemorySearchResult(episodic=episodes, semantic=sem, summaries=summaries,
-                                  insufficient_context=insufficient, context=context)
+        parsed = self.understanding.parse(query)
+        intent = str(parsed.pop("intent"))
+        comparison = parsed.pop("comparison")
+        timezone_name = str(parsed.pop("timezone_name"))
+        filters = {key: parsed[key] for key in ("start", "end", "category", "application", "domain", "project", "query")}
+        requested_limit = min(500, max(1, limit))
+        episode_limit = 500 if intent == "application_usage" else requested_limit
+        episodes = self.repository.query_episodes(**filters, limit=episode_limit)
+        keyword = filters["query"]
+        if not episodes and keyword:
+            # A phrase that remains after normalization should refine results, but
+            # it must not hide otherwise date/category-matching records.
+            relaxed = {**filters, "query": None}
+            episodes = self.repository.query_episodes(**relaxed, limit=requested_limit)
+        semantic_query = keyword or filters["application"] or filters["category"] or filters["domain"] or filters["project"]
+        if semantic_query:
+            semantic = (self.semantic_search.search(semantic_query, limit=min(20, limit))
+                        if self.semantic_search else self.repository.list_semantic(query=semantic_query, limit=min(20, limit)))
+        else:
+            semantic = []
+        summaries = (self.repository.list_summaries(start=filters["start"], end=filters["end"])
+                     if filters["start"] and filters["end"] else [])
+
+        metrics: dict[str, object] = {}
+        warnings: list[str] = []
+        if intent == "activity_aggregation":
+            metrics = self.aggregate_duration(start=filters["start"], end=filters["end"],
+                category=filters["category"], application=filters["application"],
+                domain=filters["domain"], project=filters["project"])
+        elif intent == "application_usage":
+            totals: dict[str, float] = {}
+            counts: dict[str, int] = {}
+            for episode in episodes:
+                for application in episode.applications:
+                    totals[application] = totals.get(application, 0.0) + episode.duration_seconds
+                    counts[application] = counts.get(application, 0) + 1
+            metrics = {"application_usage": [
+                {"application": app, "duration_seconds": duration, "activity_count": counts[app]}
+                for app, duration in sorted(totals.items(), key=lambda entry: (-entry[1], entry[0].casefold()))
+            ]}
+            if not metrics["application_usage"]:
+                warnings.append("No application usage records matched this query.")
+            elif len(episodes) >= 500:
+                warnings.append("Application usage totals use the latest 500 matching activity records; narrow the date range for a complete smaller-period total.")
+        elif intent == "historical_comparison":
+            if comparison:
+                first_start, first_end, second_start, second_end = comparison
+                metrics = self.compare_periods(first_start=first_start, first_end=first_end,
+                    second_start=second_start, second_end=second_end, category=filters["category"],
+                    application=filters["application"], domain=filters["domain"], project=filters["project"])
+            else:
+                warnings.append("Could not identify both periods for comparison. Try 'compare last week and this week'.")
+
+        insufficient = not episodes and not semantic and not summaries
+        if insufficient:
+            warnings.append("No stored memory matched the supported filters.")
+        provenance = [f"episode:{item.id};activity:{item.activity_id}" for item in episodes]
+        provenance += [f"semantic:{item.id};supports:{','.join(map(str, item.supporting_memory_ids))}" for item in semantic]
+        provenance += [f"summary:{item.id};supports:{','.join(map(str, item.supporting_memory_ids))}" for item in summaries]
+        context = self._context(episodes, semantic, summaries, max_chars=6000)
+        if len(context) >= 6000:
+            warnings.append("Context was truncated at 6000 characters; narrow the date range to include all evidence.")
+        return MemorySearchResult(episodic=episodes, semantic=semantic, summaries=summaries,
+            insufficient_context=insufficient, context=context, intent=intent,
+            timezone_name=timezone_name, date_start=filters["start"], date_end=filters["end"],
+            metrics=metrics, provenance=provenance, warnings=warnings)
 
     def aggregate_duration(self, **filters) -> dict[str, float | int]:
         """Return factual totals from SQL, never from language-model output."""
@@ -202,7 +364,12 @@ class MemoryRetrievalService:
         for item in semantic:
             lines.append(f"Known from {item.occurrence_count} recorded occurrence(s): {item.content}")
         for item in episodes:
-            lines.append(f"[{item.started_at.isoformat()}] {item.category}: {item.description} ({round(item.duration_seconds / 60)} min)")
+            details = []
+            if item.project: details.append(f"project: {item.project}")
+            if item.applications: details.append("apps: " + ", ".join(item.applications[:4]))
+            if item.domains: details.append("sites: " + ", ".join(item.domains[:4]))
+            suffix = f" [{'; '.join(details)}]" if details else ""
+            lines.append(f"[{item.started_at.isoformat()}] {item.category}: {item.description}{suffix} ({round(item.duration_seconds / 60)} min)")
         return "\n".join(lines)[:max_chars]
 
 
