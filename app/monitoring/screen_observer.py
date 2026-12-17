@@ -69,7 +69,10 @@ class ScreenObserver:
         """Build PostgreSQL storage and optional local Ollama vision from env."""
 
         repository = PostgresScreenObservationRepository.from_environment()
-        model = os.environ.get("VISION_MODEL", "").strip()
+        model = (
+            os.environ.get("FOCUSPAW_VISION_MODEL", "").strip()
+            or os.environ.get("VISION_MODEL", "").strip()
+        )
         provider = None
         try:
             provider = OllamaVisionProvider(model=model) if model else None

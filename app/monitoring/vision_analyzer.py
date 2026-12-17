@@ -82,8 +82,8 @@ class OllamaVisionProvider:
         self,
         model: str | None = None,
         *,
-        base_url: str = "http://127.0.0.1:11434",
-        timeout_seconds: float = 120.0,
+        base_url: str | None = None,
+        timeout_seconds: float | None = None,
         allow_remote: bool = False,
         client: httpx.Client | None = None,
     ) -> None:
@@ -93,6 +93,24 @@ class OllamaVisionProvider:
                 "Set model or FOCUSPAW_VISION_MODEL to an installed Ollama vision model. "
                 "FocusPaw does not download models automatically."
             )
+        base_url = (
+            base_url
+            or os.environ.get("FOCUSPAW_OLLAMA_BASE_URL", "").strip()
+            or os.environ.get("OLLAMA_BASE_URL", "").strip()
+            or "http://127.0.0.1:11434"
+        )
+        if timeout_seconds is None:
+            timeout_value = (
+                os.environ.get("FOCUSPAW_VISION_TIMEOUT_SECONDS", "").strip()
+                or os.environ.get("OLLAMA_VISION_TIMEOUT_SECONDS", "").strip()
+                or "300"
+            )
+            try:
+                timeout_seconds = float(timeout_value)
+            except ValueError as exc:
+                raise ValueError(
+                    "FOCUSPAW_VISION_TIMEOUT_SECONDS must be a positive number."
+                ) from exc
         if timeout_seconds <= 0:
             raise ValueError("timeout_seconds must be greater than zero")
 
@@ -134,7 +152,7 @@ class OllamaVisionProvider:
             ],
             "format": _VISION_JSON_SCHEMA,
             "stream": False,
-            "options": {"temperature": 0, "num_ctx": 8192},
+            "options": {"temperature": 0, "num_ctx": 8192, "num_predict": 1024},
         }
         try:
             response = self._client.post(
@@ -259,8 +277,16 @@ class VisionAnalyzer:
 
         prompt = self._build_prompt(ocr_result)
         try:
-            raw_response = self.provider.analyze(image.image_bytes, prompt)
-            parsed = self._parse_response(raw_response)
+            parsed = None
+            for attempt in range(2):
+                raw_response = self.provider.analyze(image.image_bytes, prompt)
+                try:
+                    parsed = self._parse_response(raw_response)
+                    break
+                except VisionAnalysisError as exc:
+                    if "not valid JSON" not in str(exc) or attempt == 1:
+                        raise
+                    logger.warning("Vision model returned incomplete JSON; retrying once.")
             result = VisionAnalysisResult(
                 monitor_id=image.monitor_id,
                 captured_at=image.captured_at,

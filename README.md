@@ -8,20 +8,20 @@ FocusPaw is a local-first personal AI desktop companion that observes permitted 
 
 ## Status
 
-Screenshot capture, image processing, OCR, local vision analysis, structured PostgreSQL screen observations, and foreground application metadata observation are implemented. Activity analysis and the desktop UI remain future work.
+Screenshot capture, image processing, OCR, local vision analysis, structured PostgreSQL screen observations, foreground application metadata observation, browser observation, the shared Observation Collector, and deterministic Activity Analyzer are implemented. The desktop UI and more advanced AI analysis remain future work.
 
 ## Principles
 
 - Memory is shared infrastructure for the assistant, analytics, and reports.
 - Raw observations, inferences, user-confirmed facts, and generated summaries remain distinguishable and traceable to evidence.
 - Deterministic code calculates durations and statistics. AI interprets validated, minimized context and must not invent personal history.
-- SQLite structured memory comes first; vector search is deferred until a demonstrated retrieval need.
+- Structured activity and memory records share the configured PostgreSQL database; vector search remains optional until a demonstrated retrieval need.
 - Monitoring is visible, local by default, configurable, pausable, and erasable. No keylogging, credential capture, or hidden monitoring; screenshot capture is explicit and never automatic.
 - Build a modular monolith. Keep platform and AI providers behind replaceable interfaces.
 
 ## Planned technology
 
-Python 3.12+, PySide6, SQLite, SQLAlchemy 2.x, pytest, and Ollama as the default local AI provider. Initial target: Windows 11. Do not assume a model is installed or download one without consent. FastAPI is not part of the initial 2.0 design; services can later be exposed through an API if a real boundary appears.
+Python 3.12+, PySide6, PostgreSQL, SQLAlchemy 2.x, pytest, and optional local Ollama integration. Initial target: Windows 11. Do not assume a model is installed or download one without consent.
 
 ## Project documents
 
@@ -82,6 +82,7 @@ The default backend streams PNG bytes to the Tesseract executable through stdin 
 ## Vision model integration (Phase 4)
 
 Vision analysis runs through a local Ollama model. Select a vision-capable model already installed in Ollama; FocusPaw does not download models automatically. Configure it with `FOCUSPAW_VISION_MODEL` or pass a model name directly. The default Ollama URL is loopback-only; remote endpoints require explicit `allow_remote=True` because screenshots may contain private information.
+Set `FOCUSPAW_VISION_TIMEOUT_SECONDS` to adjust the Ollama request timeout (default: 300 seconds).
 
 ```python
 from app.monitoring.image_processing import ImageProcessingService
@@ -136,16 +137,28 @@ from main import app, observation_collector
 from app.monitoring.application_observation import ApplicationObserver
 from app.monitoring.screen_observer import ScreenObserver
 
-app.state.activity_analyzer = activity_analyzer  # process_observation(envelope)
+# FastAPI configures ActivityAnalyzer automatically when DATABASE_URL is set.
 application_observer = ApplicationObserver(on_event=observation_collector.collect)
-screen_observer = ScreenObserver.from_environment(
-    on_observation=observation_collector.collect,
-)
+screen_observer = ScreenObserver.from_environment(on_observation=observation_collector.collect)
 ```
 
 FastAPI wires browser and foreground application events to the shared collector during startup. Screenshot capture is also wired, but starts only when `ENABLE_SCREENSHOTS=true`; it remains disabled by default. `FOCUSPAW_APPLICATION_OBSERVATION_ENABLED` can disable foreground application polling. All observers are stopped during FastAPI shutdown.
 
-Activity Analysis receives normalized envelopes through `process_observation` when an analyzer is assigned to `app.state.activity_analyzer`. This repository does not yet contain the Activity Analyzer implementation; without an injected analyzer, FastAPI logs a warning and collected events are not analyzed.
+FastAPI creates ActivityAnalyzer from `DATABASE_URL` during startup, routes normalized envelopes through `process_observation`, and closes active records on shutdown. If no database URL is configured, application polling stays disabled and activity analysis is unavailable.
+
+## Activity Analyzer
+
+[`app/monitoring/activity_analyzer/`](app/monitoring/activity_analyzer/) coordinates classification, correlation, duration tracking, and persistence. Its deterministic classifier considers application/process metadata, screen type, OCR and vision summaries, browser domains, and page titles. It assigns categories such as `Development`, `Research`, `Communication`, `Writing`, `Design`, `Media`, `Browsing`, `System`, and `Other`, with confidence and compact evidence attached to each record.
+
+Observations with the same category are correlated while they arrive within the default five-minute session gap. Duration uses `time.monotonic()` between observations, plus source session-duration hints when available. The SQLAlchemy repository writes records to `activity_records` in the existing `DATABASE_URL` database and restores the latest active activity after restart. It does not store another copy of raw source observations.
+
+## Memory Engine
+
+[`app/monitoring/memory_engine/`](app/monitoring/memory_engine/) receives saved Activity Analyzer records through its callback. Ingestion upserts one episodic memory per activity ID, so activity updates and startup reconciliation do not create duplicate episodes. Repeated observed applications, domains, and explicit project metadata are represented as semantic facts linked to supporting episodes. No project name is guessed from screen text.
+
+Memory tables live in the same PostgreSQL database as `activity_records`. They are initialized during application startup and can also be created with the SQL migration in [`app/database/migrations/001_memory_engine.sql`](app/database/migrations/001_memory_engine.sql). Daily, weekly, and monthly summaries preserve their episode references. A configured local Ollama model may summarize facts; when it is unavailable, the service generates a deterministic summary from stored categories, durations, and application names. Set `FOCUSPAW_MEMORY_MODEL` to enable Ollama and `FOCUSPAW_TIMEZONE` to interpret calendar periods. Summaries are regenerated only when their source fingerprint changes.
+
+`MemoryRetrievalService.search()` supports date bounds, category, application, domain, project, and keyword filters. `MemoryContextBuilder.build()` returns structured memories and a bounded context, with an insufficient-context flag when no evidence matches. Deterministic intent/date parsing supports common relative periods; callers can use `search()` with explicit UTC bounds for custom ranges. Vector search and numerical comparison answers are not implemented yet. Set `FOCUSPAW_MEMORY_RETENTION_DAYS` to a positive number to remove older episodic and derived memory records at startup; zero retains them indefinitely. The FastAPI app exposes the ingestion, retrieval, context, summary, and retention services on `app.state` for future chat integration.
 
 ## Application observation
 

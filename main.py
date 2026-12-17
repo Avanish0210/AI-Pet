@@ -13,6 +13,12 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.monitoring.application_observation.config import ApplicationObservationConfig
 from app.monitoring.application_observation.observer import ApplicationObserver
+from app.monitoring.activity_analyzer.analyzer import ActivityAnalyzer
+from app.monitoring.memory_engine.repository import MemoryRepository
+from app.monitoring.memory_engine.services import (
+    MemoryContextBuilder, MemoryIngestionService, MemoryRetrievalService,
+    MemoryRetentionService, MemorySummarizationService,
+)
 from app.monitoring.browser_observation.api import create_browser_router
 from app.monitoring.browser_observation.config import BrowserObservationConfig
 from app.monitoring.browser_observation.observer import BrowserObserver
@@ -53,10 +59,59 @@ async def lifespan(_app: FastAPI):
     expiry_task = None
     application_observer = None
     screen_observer = None
+    activity_analyzer = None
+    memory_repository = None
     try:
+        if _app.state.activity_analyzer is None and os.environ.get("DATABASE_URL"):
+            memory_ingestion = None
+            try:
+                memory_repository = await asyncio.to_thread(MemoryRepository.from_environment)
+                memory_ingestion = MemoryIngestionService(memory_repository)
+                _app.state.memory_repository = memory_repository
+                _app.state.memory_ingestion = memory_ingestion
+                zone = os.getenv("FOCUSPAW_TIMEZONE", "UTC")
+                _app.state.memory_retrieval = MemoryRetrievalService(memory_repository, timezone_name=zone)
+                _app.state.memory_context_builder = MemoryContextBuilder(_app.state.memory_retrieval)
+                _app.state.memory_summarization = MemorySummarizationService(memory_repository, timezone_name=zone)
+                retention_days = int(os.getenv("FOCUSPAW_MEMORY_RETENTION_DAYS", "0"))
+                _app.state.memory_retention = MemoryRetentionService(memory_repository, retention_days)
+                if retention_days:
+                    await asyncio.to_thread(_app.state.memory_retention.prune)
+            except Exception:
+                logger.exception("Memory Engine could not initialize; activity analysis will continue")
+                if memory_repository is not None:
+                    memory_repository.close()
+                    memory_repository = None
+                _app.state.memory_repository = None
+                _app.state.memory_ingestion = None
+                _app.state.memory_retention = None
+            _app.state.activity_analyzer = await asyncio.to_thread(
+                ActivityAnalyzer.from_environment,
+                **({"on_activity": memory_ingestion.ingest} if memory_ingestion else {}),
+            )
+            if memory_ingestion:
+                # Reconcile activity history after a prior ingestion outage or restart.
+                try:
+                    history = await asyncio.to_thread(_app.state.activity_analyzer.repository.list_recent, limit=10000)
+                    for activity in reversed(history):
+                        try:
+                            await asyncio.to_thread(memory_ingestion.ingest, activity)
+                        except Exception:
+                            logger.exception("Could not reconcile an activity into memory")
+                except Exception:
+                    logger.exception("Could not load activity history for memory reconciliation")
+        if browser_config.is_configured and _app.state.activity_analyzer is None:
+            raise RuntimeError(
+                "DATABASE_URL is required when authenticated browser observation is enabled"
+            )
+        activity_analyzer = _app.state.activity_analyzer
+
         application_observer = ApplicationObserver(
             config=ApplicationObservationConfig(
-                enabled=_env_flag("FOCUSPAW_APPLICATION_OBSERVATION_ENABLED", default=True)
+                enabled=(
+                    _env_flag("FOCUSPAW_APPLICATION_OBSERVATION_ENABLED", default=True)
+                    and activity_analyzer is not None
+                )
             ),
             on_event=observation_collector.collect,
         )
@@ -75,7 +130,7 @@ async def lifespan(_app: FastAPI):
 
         if _app.state.activity_analyzer is None:
             logger.warning(
-                "Activity Analyzer is not configured; collected observations will not be analyzed"
+                "Activity Analyzer is unavailable; configure DATABASE_URL to analyze observations"
             )
 
         if browser_config.is_configured:
@@ -104,6 +159,10 @@ async def lifespan(_app: FastAPI):
                 "application observer",
                 application_observer.stop if application_observer is not None else None,
             ),
+            (
+                "activity analyzer",
+                activity_analyzer.close if activity_analyzer is not None else None,
+            ),
         ]
         for name, shutdown in shutdowns:
             if shutdown is None:
@@ -115,6 +174,18 @@ async def lifespan(_app: FastAPI):
 
         _app.state.screen_observer = None
         _app.state.application_observer = None
+        _app.state.activity_analyzer = None
+        _app.state.memory_repository = None
+        _app.state.memory_ingestion = None
+        _app.state.memory_retrieval = None
+        _app.state.memory_context_builder = None
+        _app.state.memory_summarization = None
+        _app.state.memory_retention = None
+        if memory_repository is not None:
+            try:
+                await asyncio.to_thread(memory_repository.close)
+            except Exception:
+                logger.exception("Could not close Memory Engine repository")
 
 
 app = FastAPI(lifespan=lifespan)
@@ -123,6 +194,12 @@ observation_collector = ObservationCollector(
 )
 app.state.observation_collector = observation_collector
 app.state.activity_analyzer = None
+app.state.memory_repository = None
+app.state.memory_ingestion = None
+app.state.memory_retrieval = None
+app.state.memory_context_builder = None
+app.state.memory_summarization = None
+app.state.memory_retention = None
 app.state.application_observer = None
 app.state.screen_observer = None
 browser_observer = BrowserObserver(browser_config, on_event=observation_collector.collect)

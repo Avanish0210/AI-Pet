@@ -37,6 +37,9 @@ def test_lifespan_wires_and_stops_screen_and_application_observers(monkeypatch) 
         def process_observation(self, observation) -> None:
             self.received.append(observation)
 
+        def close(self) -> None:
+            pass
+
     class FakeApplicationObserver:
         def __init__(self, *, config, on_event) -> None:
             self.config = config
